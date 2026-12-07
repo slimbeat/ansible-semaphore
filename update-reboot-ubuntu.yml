@@ -1,23 +1,70 @@
-- hosts: all
+- name: Patch and reboot Debian/Ubuntu hosts
+  hosts: all
   become: true
+  gather_facts: true
+  gather_subset: [min]
+  strategy: free          # each host runs at its own pace; slow or failed hosts don't hold up the rest
   vars_files:
     - secrets.yml
+  vars:
+    allow_reboot: true    # set false (-e allow_reboot=false) to only report pending reboots
+    apt_lock_timeout: 300 # seconds to wait for unattended-upgrades or other dpkg locks
+
   tasks:
-    - name: Update package cache
-      apt:
-        update_cache: yes
-        cache_valid_time: 3600
+    - name: Patch host (errors are caught per host)
+      block:
+        - name: Skip hosts that are not Debian/Ubuntu
+          ansible.builtin.meta: end_host
+          when: ansible_facts.os_family != 'Debian'
 
-    - name: Upgrade all packages
-      apt:
-        upgrade: yes
-        autoremove: yes
-        autoclean: yes
+        - name: Update cache and upgrade all packages
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 3600
+            upgrade: "yes"        # use "dist" if you also want new dependencies / kernel meta changes
+            autoremove: true
+            autoclean: true
+            lock_timeout: "{{ apt_lock_timeout }}"
+          register: apt_result
+          retries: 3
+          delay: 30
+          until: apt_result is succeeded
 
-    - name: Reboot if required no confirm
-      reboot:
-#        when: reboot_required_file.stat.exists == true
-        msg: "A system reboot is required to apply changes. The system will reboot automatically in 30 seconds."
-        reboot_timeout: 60
-        post_reboot_delay: 10
-        pre_reboot_delay: 5
+        - name: Check whether a reboot is required
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: reboot_required_file
+
+        - name: Reboot if required
+          ansible.builtin.reboot:
+            msg: "Rebooting to apply package updates (Ansible)."
+            pre_reboot_delay: 5
+            post_reboot_delay: 10
+            reboot_timeout: 600     # 60 s is too short for most servers to come back
+          when:
+            - allow_reboot | bool
+            - reboot_required_file.stat.exists
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            patch_status: >-
+              OK - packages {{ 'changed' if apt_result is changed else 'unchanged' }},
+              reboot {{ 'done' if (allow_reboot | bool and reboot_required_file.stat.exists)
+                        else ('PENDING' if reboot_required_file.stat.exists else 'not needed') }}
+
+      rescue:
+        - name: Record failure and carry on
+          ansible.builtin.set_fact:
+            patch_status: >-
+              FAILED at '{{ ansible_failed_task.name }}':
+              {{ ansible_failed_result.msg | default('see log') }}
+
+- name: Summary
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Result per host
+      ansible.builtin.debug:
+        msg: "{{ item }}: {{ hostvars[item].patch_status | default('UNREACHABLE / not run') }}"
+      loop: "{{ groups['all'] }}"
