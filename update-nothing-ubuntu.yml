@@ -1,25 +1,72 @@
-- hosts: all
+---
+# Update Debian/Ubuntu servers without rebooting. Pending reboots are only reported.
+# A failure on one host never stops the others.
+# Run:  ansible-playbook -i inventory update-no-reboot.yml
+
+- name: Update packages (no reboot)
+  hosts: all
   become: true
   gather_facts: false
-  serial: 1
+  serial: 1               # one host at a time; remove (and use -f 20) for a much faster run
 
   tasks:
-    - name: Upgrade all packages
-      ansible.builtin.apt:
-        update_cache: true
-        cache_valid_time: 3600
-        upgrade: safe
-        autoremove: true
-        autoclean: true
-        lock_timeout: 300
+    - name: Update host (errors are caught per host)
+      block:
+        - name: Upgrade all packages
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 3600
+            upgrade: safe
+            autoremove: true
+            autoclean: true
+            lock_timeout: 300
+          register: apt_result
+          retries: 3
+          delay: 30
+          until: apt_result is succeeded
 
-    - name: Check whether a reboot is required
-      ansible.builtin.stat:
-        path: /var/run/reboot-required
-      register: reboot_required
+        - name: Check whether a reboot is required
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: reboot_required
 
-    - name: Reboot if required
-      ansible.builtin.reboot:
-        reboot_timeout: 600
-        msg: "Rebooting after package upgrades"
-      when: reboot_required.stat.exists
+        - name: Read packages that need the reboot
+          ansible.builtin.slurp:
+            src: /var/run/reboot-required.pkgs
+          register: reboot_pkgs
+          when: reboot_required.stat.exists
+          failed_when: false    # file is optional
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            update_status: >-
+              OK - packages {{ 'changed' if apt_result is changed else 'unchanged' }},
+              reboot {{ 'PENDING' if reboot_required.stat.exists else 'not needed' }}
+              {%- if reboot_pkgs.content is defined %}
+              ({{ (reboot_pkgs.content | b64decode).split() | unique | join(', ') }})
+              {%- endif %}
+
+      rescue:
+        - name: Record failure and carry on
+          ansible.builtin.set_fact:
+            update_status: >-
+              FAILED at '{{ ansible_failed_task.name }}':
+              {{ ansible_failed_result.msg | default('see log') }}
+
+- name: Summary
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Result per host
+      ansible.builtin.debug:
+        msg: "{{ item }}: {{ hostvars[item].update_status | default('UNREACHABLE / not run') }}"
+      loop: "{{ groups['all'] }}"
+
+    - name: Hosts waiting for a reboot
+      ansible.builtin.debug:
+        msg: >-
+          {{ groups['all'] | map('extract', hostvars)
+             | selectattr('update_status', 'defined')
+             | selectattr('update_status', 'search', 'PENDING')
+             | map(attribute='inventory_hostname') | list }}
